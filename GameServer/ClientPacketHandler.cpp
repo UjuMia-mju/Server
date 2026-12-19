@@ -44,6 +44,45 @@ namespace
 		auto sendBuffer = ClientPacketHandler::MakeSendBuffer(errorPkt);
 		session->Send(sendBuffer);
 	}
+
+	void SendGetCurrencyError(PacketSessionRef& session, const std::string& errorMsg)
+	{
+		Protocol::S_GET_CURRENCY errorPkt;
+		errorPkt.set_success(false);
+		auto sendBuffer = ClientPacketHandler::MakeSendBuffer(errorPkt);
+		session->Send(sendBuffer);
+	}
+
+	void SendShowStageError(PacketSessionRef& session, const std::string& errorMsg)
+	{
+		Protocol::S_SHOW_STAGE errorPkt;
+		errorPkt.set_success(false);
+		auto sendBuffer = ClientPacketHandler::MakeSendBuffer(errorPkt);
+		session->Send(sendBuffer);
+	}
+
+	// 로그용 이메일 마스킹: @ 앞부분은 앞 2글자만 남긴다 (player12@test.com -> pl******@test.com)
+	string MaskEmail(const string& email)
+	{
+		size_t at = email.find('@');
+		size_t localLen = (at == string::npos) ? email.size() : at;
+		size_t keep = min<size_t>(2, localLen);
+		return email.substr(0, keep) + string(localLen - keep, '*') + email.substr(localLen);
+	}
+
+	void SendGameClearError(PacketSessionRef& session)
+	{
+		Protocol::S_GAME_CLEAR errorPkt;
+		errorPkt.set_success(false);
+		auto sendBuffer = ClientPacketHandler::MakeSendBuffer(errorPkt);
+		session->Send(sendBuffer);
+	}
+
+	// 응답 패킷이 따로 없는 패킷(이동, 애니메이션, 정적 데이터 조회 등)은 인증 실패 시 응답 없이 무시한다
+	// (실패 로그는 AuthValidator가 남김)
+	void IgnoreAuthError(PacketSessionRef& session, const std::string& errorMsg)
+	{
+	}
 }
 
 #define CHECK_AUTH_LOGIN(session, ErrorSender) \
@@ -68,13 +107,14 @@ namespace
 bool Handle_INVALID(PacketSessionRef& session, BYTE* buffer, int32 len)
 {
 	PacketHeader* header = reinterpret_cast<PacketHeader*>(buffer);
-	// TODO : Log
+	cout << "Invalid packet received - ID: " << header->id << ", Size: " << header->size << endl;
 	return false;
 }
 
 bool Handle_C_GET_DB_DATA(PacketSessionRef& session, Protocol::C_GET_DB_DATA& pkt)
 {
-	GameSessionRef gameSession = static_pointer_cast<GameSession>(session);
+	// 클라이언트는 로그인 성공 후(S_LOGIN)에만 요청하므로 로그인 필요
+	CHECK_AUTH_LOGIN(session, IgnoreAuthError);
 
 	// DB에서 정보를 보낸다. (가차 리스트, 스킨 리스트, 스테이지 리스트)
 
@@ -99,13 +139,14 @@ bool Handle_C_GET_DB_DATA(PacketSessionRef& session, Protocol::C_GET_DB_DATA& pk
 	return true;
 }
 
+// 테스트용 패킷(C_TEST_ENTER_ROOM, C_TEST_ENTER_GAME)은 ENABLE_TEST_PACKETS를 정의한 빌드에서만 동작한다.
+// 정식 빌드에서는 GameServer.cpp에서 Handle_INVALID로 등록을 바꾸고, 여기에는 빈 정의만 남긴다
+// (ClientPacketHandler.h는 빌드할 때마다 생성되며 Init에서 두 핸들러를 참조하므로 정의는 필요함)
+#ifdef ENABLE_TEST_PACKETS
 bool Handle_C_TEST_ENTER_ROOM(PacketSessionRef& session, Protocol::C_TEST_ENTER_ROOM& pkt)
 {
-	GameSessionRef gameSession = static_pointer_cast<GameSession>(session);
+	CHECK_AUTH_LOGIN(session, SendEnterGameError);
 	PlayerRef player = gameSession->GetPlayer();
-
-	if (player == nullptr)
-		return false;
 
 	auto room = GetGlobalTestRoom();
 	gameSession->SetRoom(room);
@@ -126,7 +167,7 @@ bool Handle_C_TEST_ENTER_ROOM(PacketSessionRef& session, Protocol::C_TEST_ENTER_
 
 			// 3. 본인 클라이언트에게 방/게임 입장 성공 사실과 방 정보(방장 정보 등)를 전송
 			Protocol::S_ENTER_ROOM enterRoomPkt;
-			room->MakeEnterRoomPacket(gameSession, enterRoomPkt);
+			room->MakeEnterRoomPacket(enterRoomPkt);
 
 			auto sendBuffer = ClientPacketHandler::MakeSendBuffer(enterRoomPkt);
 			session->Send(sendBuffer);
@@ -136,6 +177,12 @@ bool Handle_C_TEST_ENTER_ROOM(PacketSessionRef& session, Protocol::C_TEST_ENTER_
 
 	return true;
 }
+#else
+bool Handle_C_TEST_ENTER_ROOM(PacketSessionRef& session, Protocol::C_TEST_ENTER_ROOM& pkt)
+{
+	return false;
+}
+#endif
 
 bool Handle_C_RELAY_PACKET(PacketSessionRef& session, Protocol::C_RELAY_PACKET& pkt)
 {
@@ -151,7 +198,7 @@ bool Handle_C_RELAY_PACKET(PacketSessionRef& session, Protocol::C_RELAY_PACKET& 
 
 	auto sendBuffer = ClientPacketHandler::MakeSendBuffer(relayPkt);
 
-	// 방 릴레이 함수 호출 (requireHostAuthority 플래그에 따라 분기)
+	// 방 릴레이 함수 호출 (경로는 보낸 사람이 방장인지로 서버가 정함. 플래그는 방장이 보낼 때만 사용)
 	room->RelayPacket(player, sendBuffer, pkt.require_host_authority());
 
 	return true;
@@ -161,10 +208,22 @@ bool Handle_C_LOGIN(PacketSessionRef& session, Protocol::C_LOGIN& pkt)
 {
 	GameSessionRef gameSession = static_pointer_cast<GameSession>(session);
 
+	// 이미 로그인한 세션의 재로그인은 거절 (기존 플레이어/방 상태를 정리하지 않고 덮어쓰게 되므로)
+	if (gameSession->GetPlayer() != nullptr)
+	{
+		cout << "Login rejected: already logged in - Player: " << gameSession->GetPlayer()->name << endl;
+
+		Protocol::S_LOGIN failPkt;
+		failPkt.set_success(false);
+		session->Send(ClientPacketHandler::MakeSendBuffer(failPkt));
+		return false;
+	}
+
 	string email = pkt.userid();
 	string password = pkt.psw();
 
-	cout << "Received Login - Email: " << email << ", Password: " << password << endl;
+	// 비밀번호는 로그에 남기지 않는다
+	cout << "Received Login - Email: " << MaskEmail(email) << endl;
 
 	Protocol::S_LOGIN sLoginPkt;
 
@@ -230,14 +289,14 @@ bool Handle_C_LOGIN(PacketSessionRef& session, Protocol::C_LOGIN& pkt)
 		else
 		{
 			sLoginPkt.set_success(false);
-			std::cout << "Failed to retrieve player info for email: " << email << endl;
+			std::cout << "Failed to retrieve player info for email: " << MaskEmail(email) << endl;
 		}
 	}
 	else
 	{
 		// Fail to Login
 		sLoginPkt.set_success(false);
-		std::cout << "Failed to validate account for email: " << email << endl;
+		std::cout << "Failed to validate account for email: " << MaskEmail(email) << endl;
 	}
 
 	auto sendBuffer = ClientPacketHandler::MakeSendBuffer(sLoginPkt);
@@ -250,9 +309,17 @@ bool Handle_C_LOGIN(PacketSessionRef& session, Protocol::C_LOGIN& pkt)
 
 bool Handle_C_GET_CURRENCY(PacketSessionRef& session, Protocol::C_GET_CURRENCY& pkt)
 {
-	GameSessionRef gameSession = std::static_pointer_cast<GameSession>(session);
+	CHECK_AUTH_LOGIN(session, SendGetCurrencyError);
 
-	int32 dbPlayerId = gameSession->GetPlayerInfo()->GetDbUserId();
+	PlayerInfoRef playerInfo = gameSession->GetPlayerInfo();
+	if (playerInfo == nullptr)
+	{
+		cout << "Get currency failed: no player info" << endl;
+		SendGetCurrencyError(session, "No player info");
+		return false;
+	}
+
+	int32 dbPlayerId = playerInfo->GetDbUserId();
 	int32 dbCoin = 0;
 	int32 dbGem = 0;
 	Protocol::S_GET_CURRENCY resPkt;
@@ -353,7 +420,8 @@ bool Handle_C_GACHA(PacketSessionRef& session, Protocol::C_GACHA& pkt)
 
 bool Handle_C_GACHA_POOL_LIST(PacketSessionRef& session, Protocol::C_GACHA_POOL_LIST& pkt)
 {
-	GameSessionRef gameSession = static_pointer_cast<GameSession>(session);
+	// 클라이언트는 가챠 화면(로그인 후)에서 C_GET_CURRENCY와 함께 요청하므로 로그인 필요
+	CHECK_AUTH_LOGIN(session, IgnoreAuthError);
 
 	if (gameSession->GetPlayerInfo() == nullptr)
 	{
@@ -484,47 +552,12 @@ bool Handle_C_ENTER_ROOM(PacketSessionRef& session, Protocol::C_ENTER_ROOM& pkt)
 		session->Send(sendBuffer);
 		return false;
 	}
-	// 방이 꽉 찼는지 체크
-	if (targetRoom->GetCurrentCount() >= targetRoom->GetMaxCount())
-	{
-		std::cout << "Enter room failed: Room is full" << endl;
 
-		Protocol::S_ENTER_ROOM errorPkt;
-		errorPkt.set_success(false);
-		errorPkt.set_error_msg("Room is full");
-		auto sendBuffer = ClientPacketHandler::MakeSendBuffer(errorPkt);
-		session->Send(sendBuffer);
-		return false;
-	}
-
-	// 게임이 이미 시작되었는지 체크
-	if (targetRoom->IsPlaying())
-	{
-		std::cout << "Enter room failed: Game already started" << endl;
-
-		Protocol::S_ENTER_ROOM errorPkt;
-		errorPkt.set_success(false);
-		errorPkt.set_error_msg("Game already started");
-		auto sendBuffer = ClientPacketHandler::MakeSendBuffer(errorPkt);
-		session->Send(sendBuffer);
-		return false;
-	}
-
-	// 방에 입장
-	gameSession->SetRoom(targetRoom);
-	targetRoom->DoAsync(&Room::EnterLobby, gameSession->GetPlayer());
-
-	// 성공 응답 패킷 구성
-	Protocol::S_ENTER_ROOM enterRoomPkt;
-	targetRoom->MakeEnterRoomPacket(gameSession, enterRoomPkt);
-
-	auto sendBuffer = ClientPacketHandler::MakeSendBuffer(enterRoomPkt);
-	targetRoom->DoAsync([session, sendBuffer]() {
-		session->Send(sendBuffer);
-		});
+	// 정원/진행 상태 검사, 입장, 응답(S_ENTER_ROOM)은 방 작업 큐 안에서 한 번에 처리한다
+	targetRoom->DoAsync(&Room::TryEnterLobby, gameSession->GetPlayer(), gameSession, EnterSource::Normal);
 
 	std::cout << "Player " << gameSession->GetPlayer()->name
-		<< " entered room " << roomId << endl;
+		<< " requested to enter room " << roomId << endl;
 
 	return true;
 }
@@ -653,26 +686,13 @@ bool Handle_C_INVITE_RESPONSE(PacketSessionRef& session, Protocol::C_INVITE_RESP
 
 	if (accept)
 	{
-		// 초대 수락
-		bool success = InviteManager::Instance().AcceptInvite(inviteId, gameSession);
-		responsePkt.set_success(success);
+		// 초대 수락: 입장 결과는 방 작업 큐(Room::TryEnterLobby)에서 정해지므로
+		// 응답(S_ENTER_ROOM + S_INVITE_RESPONSE)도 거기서 보낸다
+		if (InviteManager::Instance().AcceptInvite(inviteId, gameSession))
+			return true;
 
-		if (!success)
-		{
-			responsePkt.set_error_msg("Failed to join room (invite expired or room full)");
-		}
-		else
-		{
-			// 추가: 방 입장 성공 시 방 정보 전송
-			auto room = gameSession->GetRoom().lock();
-			if (room)
-			{
-				Protocol::S_ENTER_ROOM enterRoomPkt;
-				room->MakeEnterRoomPacket(gameSession, enterRoomPkt);
-				auto enterRoomBuffer = ClientPacketHandler::MakeSendBuffer(enterRoomPkt);
-				session->Send(enterRoomBuffer);
-			}
-		}
+		responsePkt.set_success(false);
+		responsePkt.set_error_msg("Failed to join room (invite expired or room full)");
 	}
 	else
 	{
@@ -706,6 +726,7 @@ bool Handle_C_START_ROOM(PacketSessionRef& session, Protocol::C_START_ROOM& pkt)
 	// 방에 있는지 체크
 	CHECK_AUTH_ROOM(session, OUT room, SendStartRoomError);
 
+	// 아래 두 검사는 빠른 실패용. 최종 판정은 Room::StartGame(작업 큐 안)에서 다시 한다
 	// 방장인지 확인
 	if (room->GetOwnerId() != gameSession->GetPlayer()->playerId)
 	{
@@ -723,9 +744,9 @@ bool Handle_C_START_ROOM(PacketSessionRef& session, Protocol::C_START_ROOM& pkt)
 	}
 
 	// 게임 시작
-	room->DoAsync(&Room::StartGame);
+	room->DoAsync(&Room::StartGame, gameSession);
 
-	std::cout << "Room " << room->GetRoomId() << " game started by " << gameSession->GetPlayer()->name << endl;
+	std::cout << "Room " << room->GetRoomId() << " start requested by " << gameSession->GetPlayer()->name << endl;
 
 	return true;
 }
@@ -739,9 +760,10 @@ bool Handle_C_ENTER_GAME(PacketSessionRef& session, Protocol::C_ENTER_GAME& pkt)
 	return true;
 }
 
+#ifdef ENABLE_TEST_PACKETS
 bool Handle_C_TEST_ENTER_GAME(PacketSessionRef& session, Protocol::C_TEST_ENTER_GAME& pkt)
 {
-	GameSessionRef gameSession = std::static_pointer_cast<GameSession>(session);
+	CHECK_AUTH_LOGIN(session, SendEnterGameError);
 
 	// 테스트 코드 부분
 	auto room = GetGlobalTestRoom();
@@ -758,6 +780,12 @@ bool Handle_C_TEST_ENTER_GAME(PacketSessionRef& session, Protocol::C_TEST_ENTER_
 
 	return true;
 }
+#else
+bool Handle_C_TEST_ENTER_GAME(PacketSessionRef& session, Protocol::C_TEST_ENTER_GAME& pkt)
+{
+	return false;
+}
+#endif
 
 bool Handle_C_GAME_CLEAR(PacketSessionRef& session, Protocol::C_GAME_CLEAR& pkt)
 {
@@ -767,16 +795,33 @@ bool Handle_C_GAME_CLEAR(PacketSessionRef& session, Protocol::C_GAME_CLEAR& pkt)
 	if (room->GetOwnerId() != gameSession->GetPlayer()->playerId)
 	{
 		std::cout << "[Game Clear Failed] Only room owner can send clear packet." << endl;
-		Protocol::S_GAME_CLEAR errorPkt;
-		errorPkt.set_success(false);
-		auto sendBuffer = ClientPacketHandler::MakeSendBuffer(errorPkt);
-		session->Send(sendBuffer);
+		SendGameClearError(session);
 		return false;
 	}
 
 	int32 map_id = pkt.map_id();
 	int32 star = pkt.star();
 	int32 clear_time = pkt.clear_time_seconds();
+
+	// 클라이언트가 보낸 값을 그대로 저장하지 않고 범위를 확인한다
+	const int32 MAX_CLEAR_STAR = 3;
+	string invalidReason;
+	if (room->IsPlaying() == false)
+		invalidReason = "game not started";
+	else if (GStageManager.HasStage(map_id) == false)
+		invalidReason = "unknown map";
+	else if (star < 0 || star > MAX_CLEAR_STAR)
+		invalidReason = "star out of range";
+	else if (clear_time <= 0)
+		invalidReason = "clear time must be positive";
+
+	if (invalidReason.empty() == false)
+	{
+		std::cout << "[Game Clear Failed] " << invalidReason << " - map: " << map_id << ", star: " << star
+			<< ", clear time: " << clear_time << ", player: " << gameSession->GetPlayer()->name << endl;
+		SendGameClearError(session);
+		return false;
+	}
 
 	// 3. StageManager에서 스테이지 클리어 정보 업데이트
 	bool updateSuccess = GStageManager.UpdateStageClearInfo(gameSession->GetPlayer()->playerId, map_id, star, clear_time);
@@ -794,7 +839,7 @@ bool Handle_C_GAME_CLEAR(PacketSessionRef& session, Protocol::C_GAME_CLEAR& pkt)
 
 bool Handle_C_SHOW_STAGE(PacketSessionRef& session, Protocol::C_SHOW_STAGE& pkt)
 {
-	GameSessionRef gameSession = std::static_pointer_cast<GameSession>(session);
+	CHECK_AUTH_LOGIN(session, SendShowStageError);
 
 	Protocol::S_SHOW_STAGE showStagePkt;
 	showStagePkt.set_success(true);
@@ -853,6 +898,8 @@ bool Handle_C_HOST_SHOW_STAGE(PacketSessionRef& session, Protocol::C_HOST_SHOW_S
 
 	auto sendBuffer = ClientPacketHandler::MakeSendBuffer(showStagePkt);
 	room->DoAsync(&Room::Broadcast, sendBuffer);
+
+	return true;
 }
 
 bool Handle_C_START_STAGE(PacketSessionRef& session, Protocol::C_START_STAGE& pkt)
@@ -954,14 +1001,8 @@ bool Handle_C_CHAT(PacketSessionRef& session, Protocol::C_CHAT& pkt)
 
 bool Handle_C_MOVE(PacketSessionRef& session, Protocol::C_MOVE& pkt)
 {
-	GameSessionRef gameSession = std::static_pointer_cast<GameSession>(session);
-
-	// 플레이어가 로그인되어 있는지 확인
-	if (gameSession->GetPlayer() == nullptr)
-	{
-		std::cout << "Move packet from non-logged in player!" << endl;
-		return false;
-	}
+	// 방에 있는 플레이어만 위치를 갱신하고 같은 방에 전달한다
+	CHECK_AUTH_ROOM(session, OUT room, IgnoreAuthError);
 
 	// 플레이어 위치 업데이트 (메모리)
 	gameSession->GetPlayer()->posX = pkt.pos().x();
@@ -991,22 +1032,15 @@ bool Handle_C_MOVE(PacketSessionRef& session, Protocol::C_MOVE& pkt)
 	auto sendBuffer = ClientPacketHandler::MakeSendBuffer(movePkt);
 
 	// 같은 방의 모든 플레이어에게 전송
-	auto roomPtr = gameSession->GetRoom().lock();
-	if (roomPtr != nullptr)
-	{
-		roomPtr->DoAsync(&Room::Broadcast, sendBuffer);
-	}
-	else
-	{
-		std::cout << "Room not found for player: " << gameSession->GetPlayer()->name << endl;
-	}
+	room->DoAsync(&Room::Broadcast, sendBuffer);
 
 	return true;
 }
 
 bool Handle_C_PLAYER_ANIMATION(PacketSessionRef& session, Protocol::C_PLAYER_ANIMATION& pkt)
 {
-	GameSessionRef gameSession = std::static_pointer_cast<GameSession>(session);
+	// 애니메이션은 방 안에서만 의미가 있음
+	CHECK_AUTH_ROOM(session, OUT room, IgnoreAuthError);
 
 	gameSession->GetPlayer()->animState = pkt.state();
 	Protocol::S_PLAYER_ANIMATION animationPkt;
@@ -1014,12 +1048,7 @@ bool Handle_C_PLAYER_ANIMATION(PacketSessionRef& session, Protocol::C_PLAYER_ANI
 	animationPkt.set_state(pkt.state());
 
 	auto sendBuffer = ClientPacketHandler::MakeSendBuffer(animationPkt);
-	auto roomPtr = gameSession->GetRoom().lock();
-
-	if (roomPtr != nullptr)
-	{
-		roomPtr->DoAsync(&Room::Broadcast, sendBuffer);
-	}
+	room->DoAsync(&Room::Broadcast, sendBuffer);
 
 	return true;
 }
@@ -1027,6 +1056,9 @@ bool Handle_C_PLAYER_ANIMATION(PacketSessionRef& session, Protocol::C_PLAYER_ANI
 bool Handle_C_PLAYER_STAT_EVENT(PacketSessionRef& session, Protocol::C_PLAYER_STAT_EVENT& pkt)
 {
 	CHECK_AUTH_ROOM(session, OUT room, SendStartRoomError);
+
+	// TODO: 스탯 이벤트 처리 미구현 (현재 클라이언트는 C_RELAY_PACKET으로 방장에게 보냄)
+	return true;
 }
 
 bool Handle_C_OBJECT_PICKUP(PacketSessionRef& session, Protocol::C_OBJECT_PICKUP& pkt)
